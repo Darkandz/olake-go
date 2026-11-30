@@ -388,6 +388,8 @@ func generateThreadID(streamID, hash string) string {
 //   - map[string]*destination.WriterThread for multiple writers keyed by stream ID
 //
 // closeLimit bounds how many writers of a map are closed at once; values below 1 close them one at a time.
+// A close that fails or panics sets *err and cancels ctx once every close has returned, so a deferred
+// step that checks ctx (CDC's PostCDC ack) does not run as if the run had succeeded.
 func handleWriterCleanup(ctx context.Context, cancel context.CancelFunc, err *error, writer any, closeLimit int, threadID string, mtState *any, dedupInserts *bool) {
 	if r := recover(); r != nil {
 		// panic is classified as internal error
@@ -402,20 +404,27 @@ func handleWriterCleanup(ctx context.Context, cancel context.CancelFunc, err *er
 
 	var closeErr error
 
+	// closeWriter closes one writer under its own child context. A metadata failure cancels only
+	// that context, so this writer's Close rolls back instead of committing while writers closing
+	// next to it still commit; the shared context is canceled below, once every close has
+	// returned and the error is known.
 	closeWriter := func(w *destination.WriterThread, metadataValue any) error {
 		var metadataState any
 		var setErr error
+
+		closeCtx, closeCancel := context.WithCancel(ctx)
+		defer closeCancel()
 
 		if metadataValue != nil {
 			ms, err := types.SetMetadataState(metadataValue, threadID)
 			if err != nil {
 				setErr = fmt.Errorf("failed to set metadata state: %w", err)
-				cancel()
+				closeCancel()
 			}
 			types.SetDedupInserts(ms, dedupInserts)
 			metadataState = ms
 		}
-		if threadErr := w.Close(ctx, metadataState); threadErr != nil {
+		if threadErr := w.Close(closeCtx, metadataState); threadErr != nil {
 			setErr = errors.Join(setErr, fmt.Errorf("failed to close writer: %w", threadErr))
 		}
 
@@ -461,13 +470,15 @@ func handleWriterCleanup(ctx context.Context, cancel context.CancelFunc, err *er
 
 // closeWriters calls closeFn for every non-nil writer, running at most limit calls at once (one at a
 // time when limit < 1). Each close is a separate destination commit, so a failed close does not stop
-// the others; all errors are joined. A panic in closeFn is re-raised once every close has returned.
+// the others; all errors are joined. A panic in closeFn is recovered and returned as an internal error
+// naming the stream rather than re-raised: the caller then fails the run and cancels its context, so a
+// deferred post-step (the CDC position ack) sees the failure instead of running during the unwind and
+// acknowledging changes whose table never committed.
 func closeWriters(writers map[string]*destination.WriterThread, limit int, closeFn func(streamID string, w *destination.WriterThread) error) error {
 	var (
-		group     errgroup.Group
-		mu        sync.Mutex
-		closeErr  error
-		recovered any
+		group    errgroup.Group
+		mu       sync.Mutex
+		closeErr error
 	)
 	group.SetLimit(max(limit, 1))
 
@@ -478,13 +489,13 @@ func closeWriters(writers map[string]*destination.WriterThread, limit int, close
 		group.Go(func() error {
 			var err error
 			defer func() {
-				r := recover()
+				if r := recover(); r != nil {
+					err = errs.Precondition(errs.InternalError, codeWriterPanicRecovered,
+						fmt.Errorf("stream[%s]: panic recovered while closing writer: %v", streamID, r))
+				}
 				mu.Lock()
 				defer mu.Unlock()
 				closeErr = errors.Join(closeErr, err)
-				if r != nil && recovered == nil {
-					recovered = r
-				}
 			}()
 			err = closeFn(streamID, w)
 			return nil
@@ -492,9 +503,6 @@ func closeWriters(writers map[string]*destination.WriterThread, limit int, close
 	}
 	_ = group.Wait()
 
-	if recovered != nil {
-		panic(recovered)
-	}
 	return closeErr
 }
 

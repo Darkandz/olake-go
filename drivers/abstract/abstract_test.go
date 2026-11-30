@@ -884,12 +884,13 @@ func TestCloseWritersClosesAllAndJoinsErrors(t *testing.T) {
 	}
 }
 
-// A panicking close is re-raised to the caller, as it was when writers closed inline, but only
-// after the other writers have closed.
-func TestCloseWritersRepanicsAfterAllClosed(t *testing.T) {
+// A panicking close comes back as an internal error naming its stream instead of a re-raised panic,
+// and the other writers still close.
+func TestCloseWritersReturnsPanicAsError(t *testing.T) {
 	probe := &concurrencyProbe{}
-	assert.PanicsWithValue(t, "boom", func() {
-		_ = closeWriters(testWriters(4), 2, func(streamID string, _ *destination.WriterThread) error {
+	var err error
+	require.NotPanics(t, func() {
+		err = closeWriters(testWriters(4), 2, func(streamID string, _ *destination.WriterThread) error {
 			if streamID == "s2" {
 				panic("boom")
 			}
@@ -897,5 +898,277 @@ func TestCloseWritersRepanicsAfterAllClosed(t *testing.T) {
 			return nil
 		})
 	})
+
 	assert.ElementsMatch(t, []string{"s0", "s1", "s3"}, probe.closed)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "stream[s2]: panic recovered while closing writer: boom")
+	got := errs.From(err)
+	assert.Equal(t, errs.InternalError, got.Category)
+	assert.Equal(t, codeWriterPanicRecovered, got.Code)
+}
+
+// closeTestDestination is a destination type registered only by the tests below, so they can build
+// real WriterThreads through a WriterPool and run the real WriterThread.Close around a fake commit.
+const closeTestDestination types.DestinationType = "abstract-close-test"
+
+// closeRecorder is the fake destination's behavior and log, keyed by stream ID.
+type closeRecorder struct {
+	failures map[string]error // commit error returned by that stream's Close
+	panics   map[string]any   // panic raised by that stream's Close
+	// barrier, when set, holds every Close until all of them have started, so the closes are in
+	// flight together when one of them fails
+	barrier *sync.WaitGroup
+
+	mu        sync.Mutex
+	committed []string // Close called with a live context: the destination commits
+	rolled    []string // Close called with a canceled context: nothing is committed
+}
+
+func (r *closeRecorder) close(ctx context.Context, streamID string) error {
+	if r.barrier != nil {
+		r.barrier.Done()
+		allStarted := make(chan struct{})
+		go func() {
+			r.barrier.Wait()
+			close(allStarted)
+		}()
+		select {
+		case <-allStarted:
+		case <-time.After(5 * time.Second):
+			return errors.New("closes did not overlap")
+		}
+	}
+
+	committed := ctx.Err() == nil
+	r.mu.Lock()
+	if committed {
+		r.committed = append(r.committed, streamID)
+	} else {
+		r.rolled = append(r.rolled, streamID)
+	}
+	r.mu.Unlock()
+
+	if p, ok := r.panics[streamID]; ok && committed {
+		panic(p)
+	}
+	return r.failures[streamID]
+}
+
+// closeTestWriter is the fake destination: every call succeeds except Close, which the recorder drives.
+type closeTestWriter struct {
+	rec      *closeRecorder
+	streamID string
+}
+
+func (w *closeTestWriter) Spec() any                   { return nil }
+func (w *closeTestWriter) Type() string                { return string(closeTestDestination) }
+func (w *closeTestWriter) Check(context.Context) error { return nil }
+func (w *closeTestWriter) Write(context.Context, []types.RawRecord) error {
+	return nil
+}
+func (w *closeTestWriter) Setup(_ context.Context, stream types.StreamInterface, _ any, _ *destination.Options) (any, *types.MetadataState, error) {
+	w.streamID = stream.ID()
+	return nil, nil, nil
+}
+func (w *closeTestWriter) FlattenAndCleanData(_ context.Context, records []types.RawRecord) (bool, []types.RawRecord, any, error) {
+	return false, records, nil, nil
+}
+func (w *closeTestWriter) EvolveSchema(context.Context, any, any) (any, error) {
+	return nil, nil //nolint:nilnil // the fake never evolves a schema
+}
+func (w *closeTestWriter) DropStreams(context.Context, []types.StreamInterface) error { return nil }
+func (w *closeTestWriter) Close(ctx context.Context, _ any) error {
+	return w.rec.close(ctx, w.streamID)
+}
+
+// newCloseTestPool registers the fake destination for the test and returns a pool over n streams.
+func newCloseTestPool(ctx context.Context, t *testing.T, rec *closeRecorder, n int) (*destination.WriterPool, []types.StreamInterface) {
+	t.Helper()
+	destination.RegisteredWriters[closeTestDestination] = func(any) (destination.Writer, func(context.Context), error) {
+		return &closeTestWriter{rec: rec}, nil, nil
+	}
+	t.Cleanup(func() { delete(destination.RegisteredWriters, closeTestDestination) })
+
+	streams := make([]types.StreamInterface, n)
+	for i := range n {
+		streams[i] = types.NewStream(fmt.Sprintf("s%d", i), "db", nil).Wrap(0)
+	}
+	pool, err := destination.NewWriterPool(ctx, &types.WriterConfig{Type: closeTestDestination}, streams, 1000)
+	require.NoError(t, err)
+	return pool, streams
+}
+
+// newCloseTestWriters returns one real WriterThread per stream, keyed by stream ID as CDC keys them.
+func newCloseTestWriters(ctx context.Context, t *testing.T, rec *closeRecorder, n int) (map[string]*destination.WriterThread, []string) {
+	t.Helper()
+	pool, streams := newCloseTestPool(ctx, t, rec, n)
+	writers := make(map[string]*destination.WriterThread, n)
+	ids := make([]string, n)
+	for i, stream := range streams {
+		w, _, err := pool.NewWriter(ctx, stream, destination.WithThreadID(stream.ID()))
+		require.NoError(t, err)
+		writers[stream.ID()] = w
+		ids[i] = stream.ID()
+	}
+	return writers, ids
+}
+
+// runWriterCleanup runs handleWriterCleanup the way streamChanges defers it and reports the error
+// it set and whether it canceled the shared context.
+func runWriterCleanup(ctx context.Context, writers map[string]*destination.WriterThread, limit int, mtState any) (bool, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var canceled atomic.Bool
+	var err error
+	handleWriterCleanup(ctx, func() { canceled.Store(true); cancel() }, &err, writers, limit, "", &mtState, nil)
+	return canceled.Load(), err
+}
+
+// No writer threads (none created, or only nil entries): nothing to close, no error, and the context
+// is left live, even with a metadata state to commit.
+func TestHandleWriterCleanupNoWriters(t *testing.T) {
+	for name, writers := range map[string]map[string]*destination.WriterThread{
+		"empty map":        {},
+		"only nil writers": {"db.s0": nil, "db.s1": nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			canceled, err := runWriterCleanup(context.Background(), writers, 3, "lsn")
+
+			require.NoError(t, err)
+			assert.False(t, canceled, "nothing failed, so the context stays live")
+		})
+	}
+}
+
+// One of three commits fails: the other two still commit, the error is returned and the run's
+// context is canceled so a deferred PostCDC skips the ack.
+func TestHandleWriterCleanupOneOfThreeFails(t *testing.T) {
+	ctx := context.Background()
+	commitErr := errors.New("commit failed")
+	rec := &closeRecorder{}
+	writers, ids := newCloseTestWriters(ctx, t, rec, 3)
+	rec.failures = map[string]error{ids[1]: commitErr}
+
+	canceled, err := runWriterCleanup(ctx, writers, 3, "lsn")
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, commitErr)
+	assert.True(t, canceled)
+	assert.ElementsMatch(t, ids, rec.committed, "every writer reached its commit")
+	assert.Empty(t, rec.rolled)
+}
+
+// A panicking commit comes back as an error: no panic leaves the cleanup, the other writers
+// commit, and the context is canceled.
+func TestHandleWriterCleanupClosePanicBecomesError(t *testing.T) {
+	ctx := context.Background()
+	rec := &closeRecorder{}
+	writers, ids := newCloseTestWriters(ctx, t, rec, 3)
+	rec.panics = map[string]any{ids[1]: "boom"}
+
+	var (
+		err      error
+		canceled bool
+	)
+	require.NotPanics(t, func() { canceled, err = runWriterCleanup(ctx, writers, 3, "lsn") })
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), fmt.Sprintf("stream[%s]: panic recovered while closing writer: boom", ids[1]))
+	assert.Equal(t, codeWriterPanicRecovered, errs.From(err).Code)
+	assert.True(t, canceled)
+	assert.ElementsMatch(t, ids, rec.committed)
+}
+
+// A metadata failure aborts only its own writer: the closes running next to it still see a live
+// context and commit, the failed writer rolls back, and the run is canceled afterwards.
+func TestHandleWriterCleanupMetadataFailureIsScopedToItsWriter(t *testing.T) {
+	ctx := context.Background()
+	rec := &closeRecorder{barrier: &sync.WaitGroup{}}
+	rec.barrier.Add(3)
+	writers, ids := newCloseTestWriters(ctx, t, rec, 3)
+	// a channel cannot be marshaled, so SetMetadataState fails for that stream only
+	mtState := map[string]any{ids[0]: "lsn", ids[1]: make(chan int), ids[2]: "lsn"}
+
+	canceled, err := runWriterCleanup(ctx, writers, 3, mtState)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to set metadata state")
+	assert.True(t, canceled)
+	assert.ElementsMatch(t, []string{ids[0], ids[2]}, rec.committed)
+	assert.Equal(t, []string{ids[1]}, rec.rolled)
+}
+
+// ackingDriver streams nothing and acks in PostCDC unless the context is done, as Postgres does.
+type ackingDriver struct {
+	stubDriver
+	state any
+
+	mu    sync.Mutex
+	acked bool
+}
+
+func (d *ackingDriver) MaxConnections() int { return 3 }
+func (d *ackingDriver) StreamChanges(context.Context, int, map[string]any, CDCMsgFn) (any, error) {
+	return d.state, nil
+}
+func (d *ackingDriver) PostCDC(ctx context.Context, _ int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	d.acked = true
+	d.mu.Unlock()
+	return nil
+}
+
+// Through streamChanges: the position is acked only when every table committed. A close that fails,
+// panics or cannot build its metadata leaves the slot where it was.
+func TestStreamChangesAcksOnlyWhenAllWritersCommit(t *testing.T) {
+	testCases := []struct {
+		name     string
+		setup    func(rec *closeRecorder, ids []string)
+		badState bool
+		acked    bool
+	}{
+		{name: "all commit", setup: func(*closeRecorder, []string) {}, acked: true},
+		{name: "one commit fails", setup: func(rec *closeRecorder, ids []string) {
+			rec.failures = map[string]error{ids[1]: errors.New("commit failed")}
+		}},
+		{name: "one close panics", setup: func(rec *closeRecorder, ids []string) {
+			rec.panics = map[string]any{ids[1]: "boom"}
+		}},
+		{name: "one metadata state fails", setup: func(*closeRecorder, []string) {}, badState: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			rec := &closeRecorder{}
+			pool, streams := newCloseTestPool(ctx, t, rec, 3)
+			ids := make([]string, len(streams))
+			for i, s := range streams {
+				ids[i] = s.ID()
+			}
+			tc.setup(rec, ids)
+
+			state := map[string]any{ids[0]: "lsn", ids[1]: "lsn", ids[2]: "lsn"}
+			if tc.badState {
+				state[ids[1]] = make(chan int)
+			}
+			drv := &ackingDriver{stubDriver: stubDriver{typ: "postgres"}, state: state}
+			a := NewAbstractDriver(ctx, drv)
+
+			var err error
+			require.NotPanics(t, func() { err = a.streamChanges(ctx, pool, 0, streams) })
+
+			assert.Equal(t, tc.acked, drv.acked, "slot acked")
+			if tc.acked {
+				require.NoError(t, err)
+				assert.ElementsMatch(t, ids, rec.committed)
+				return
+			}
+			require.Error(t, err)
+			assert.ErrorIs(t, err, context.Canceled, "PostCDC saw the canceled context")
+		})
+	}
 }
