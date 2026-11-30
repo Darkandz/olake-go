@@ -215,6 +215,16 @@ func readIcebergMetadataFile(ctx context.Context, spark sql.SparkSession, fullTa
 	return metadata, location, nil
 }
 
+// IcebergTableProperties returns a table's properties (olake_2pc among them) as the metadata file the
+// table's metadata log points at last records them.
+func IcebergTableProperties(ctx context.Context, spark sql.SparkSession, fullTableName string) (map[string]string, error) {
+	metadata, _, err := readIcebergMetadataFile(ctx, spark, fullTableName)
+	if err != nil {
+		return nil, err
+	}
+	return metadata.Properties, nil
+}
+
 // IcebergSchemaTypes returns a table's current schema as column -> Iceberg type ("fixed[16]",
 // "binary", "long", ...), read from the metadata file the table's metadata log points at. Spark
 // reports Iceberg's fixed[n] as plain binary, so this is the only view in which a fixed width can
