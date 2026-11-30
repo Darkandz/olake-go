@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -14,7 +15,6 @@ import (
 	"github.com/datazip-inc/olake/utils"
 	"github.com/datazip-inc/olake/utils/errs"
 	"github.com/datazip-inc/olake/utils/logger"
-	"golang.org/x/sync/errgroup"
 )
 
 // codeWriterPanicRecovered names a panic recovered inside a writer thread, distinct from sync command.
@@ -475,39 +475,16 @@ func handleWriterCleanup(ctx context.Context, cancel context.CancelFunc, err *er
 // deferred post-step (the CDC position ack) sees the failure instead of running during the unwind and
 // acknowledging changes whose table never committed.
 func closeWriters(writers map[string]*destination.WriterThread, limit int, closeFn func(streamID string, w *destination.WriterThread) error) error {
-	var (
-		group    errgroup.Group
-		mu       sync.Mutex
-		closeErr error
-	)
-	group.SetLimit(max(limit, 1))
-
-	for streamID, w := range writers {
-		if w == nil {
-			continue
-		}
-		group.Go(func() error {
-			var err error
-			defer func() {
-				if r := recover(); r != nil {
-					err = errs.Precondition(errs.InternalError, codeWriterPanicRecovered,
-						fmt.Errorf("stream[%s]: panic recovered while closing writer: %v", streamID, r))
-				}
-				mu.Lock()
-				defer mu.Unlock()
-				closeErr = errors.Join(closeErr, err)
-			}()
-			err = closeFn(streamID, w)
-			return err
-		})
-	}
-	// closeErr already joins every per-writer error (plus recovered panics); Wait's result is
-	// only a fallback for an error returned directly by a closure, so nothing gets duplicated.
-	if waitErr := group.Wait(); waitErr != nil && closeErr == nil {
-		closeErr = waitErr
-	}
-
-	return closeErr
+	streamIDs := slices.DeleteFunc(slices.Sorted(maps.Keys(writers)), func(streamID string) bool { return writers[streamID] == nil })
+	return utils.ConcurrentAll(streamIDs, limit, func(streamID string, _ int) (err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				err = errs.Precondition(errs.InternalError, codeWriterPanicRecovered,
+					fmt.Errorf("stream[%s]: panic recovered while closing writer: %v", streamID, r))
+			}
+		}()
+		return closeFn(streamID, writers[streamID])
+	})
 }
 
 func (a *AbstractDriver) supportsCdcColumn() bool {

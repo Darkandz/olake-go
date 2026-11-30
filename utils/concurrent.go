@@ -2,6 +2,8 @@ package utils
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"sync/atomic"
 
 	"github.com/datazip-inc/olake/constants"
@@ -24,6 +26,28 @@ func Concurrent[T any](ctx context.Context, array []T, concurrency int, execute 
 
 	// block the execution
 	return executor.Wait()
+}
+
+// ConcurrentAll runs execute for every element of array, at most concurrency at once (one at a time
+// when concurrency < 1). Unlike Concurrent it does not fail fast: a failed execution neither cancels
+// nor skips the others, every element runs, and the errors of all failed ones are returned joined with
+// errors.Join, in array order. A panic in execute is not recovered.
+func ConcurrentAll[T any](array []T, concurrency int, execute func(one T, executionNumber int) error) error {
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, max(concurrency, 1))
+	results := make([]error, len(array))
+
+	for idx, one := range array {
+		// hold the loop till a slot is available
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			results[idx] = execute(one, idx)
+		})
+	}
+
+	wg.Wait()
+	return errors.Join(results...)
 }
 
 func ConcurrentF(ctx context.Context, functions ...CtxFunc) error {
