@@ -66,7 +66,7 @@ type MultiTableSource struct {
 	AckedPosition func(ctx context.Context, t *testing.T, cfg *testutils.TestConfig) (position string, active bool)
 	// RetryCountKey is the key of the driver's retry count in source.json. The failure step sets it
 	// to 1, the lowest a config can ask for (0 means the default of 3), so the run fails after one
-	// retry instead of three.
+	// retry instead of three; every other step removes the key, so those runs get the default.
 	RetryCountKey string
 }
 
@@ -176,6 +176,8 @@ func (th *TestHandler) multiTableCDC(ctx context.Context, t *testing.T, updateTy
 			m.requireMatchesSource(ctx, t, without(m.tables, failTable)...)
 		}},
 		{"6 source changes before the recovery: recovery stops at the failed run's position, the next run applies the gap", func(t *testing.T) {
+			// back to the default retries: step 5 lowered them only to fail fast; the recovery runs
+			// must succeed, and the default gives them the headroom production has
 			m.setSourceConfig(t, 2*MultiTableCount, 0)
 			stateBefore, _ := m.position(ctx, t)
 			// Nothing changed in the source since step 5 started its run, so this is the source as of
@@ -202,6 +204,8 @@ func (th *TestHandler) multiTableCDC(ctx context.Context, t *testing.T, updateTy
 			m.requirePositionAdvanced(ctx, t, stateBefore)
 		}},
 		{"7 crash mid-commit: next run finishes the uncommitted table", func(t *testing.T) {
+			// default retries: the held commit blocks rather than fails, so the crashed run never
+			// retries, and the runs after the crash must succeed
 			m.setSourceConfig(t, 2*MultiTableCount, 0)
 			stateBefore, ackBefore := m.position(ctx, t)
 			crashTableBefore := m.destinationRows(ctx, t, crashTable)
@@ -337,17 +341,23 @@ func multiTableCatalogDoc(namespace, destinationDB, updateType string, tables []
 }
 
 // setSourceConfig sets max_threads, which bounds how many writers close at once at the end of a CDC
-// run, and, when retryCount > 0, the retry count.
+// run, and the retry count: retryCount > 0 sets it, 0 removes the key so the driver default
+// applies. Every step sets both, so no step runs with a value an earlier step left behind.
 func (m *multiTableRun) setSourceConfig(t *testing.T, maxThreads, retryCount int) {
 	t.Helper()
+	if retryCount > 0 {
+		require.NotEmpty(t, m.source.RetryCountKey, "the driver must set MultiTableSource.RetryCountKey to tune the failure step's retries")
+	}
 	require.NoError(t, testutils.EditJSONFile(m.th.GetFilePath("source.json"), func(doc map[string]interface{}) error {
 		doc["max_threads"] = maxThreads
 		if retryCount > 0 {
 			doc[m.source.RetryCountKey] = retryCount
+		} else if m.source.RetryCountKey != "" {
+			delete(doc, m.source.RetryCountKey) // restore the driver default the RetryCountKey doc promises
 		}
 		return nil
 	}), "failed to set max_threads %d in source.json", maxThreads)
-	t.Logf("max_threads=%d for this sync", maxThreads)
+	t.Logf("max_threads=%d retries=%s for this sync", maxThreads, testutils.Ternary(retryCount > 0, fmt.Sprint(retryCount), "default").(string))
 }
 
 // change makes one round of changes in each of tables: an update of a seeded row, two inserts and a
@@ -629,7 +639,10 @@ func (f *catalogFault) heldCommits(ctx context.Context, t *testing.T) int {
 		return -1
 	}
 	var n int
-	_, _ = fmt.Sscan(out, &n)
+	if _, scanErr := fmt.Sscan(out, &n); scanErr != nil {
+		t.Logf("failed to parse held-commit count %q: %v", out, scanErr)
+		return -1
+	}
 	return n
 }
 
