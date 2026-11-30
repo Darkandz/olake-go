@@ -211,6 +211,18 @@ func updateRowQuery(table string, cols []seedColumn, primaryKey string) string {
 
 // ExecuteQuery executes MySQL queries for testing based on the operation type. Columns named in
 // conf.SeedExcludedColumns are left out of the seed DDL and DML entirely.
+// sourceConnString is the DSN of the database the suite's source config points at.
+func sourceConnString(conf *testutils.TestConfig) string {
+	config := conf.SourceBaseConfig
+	// the mysql driver spells its single host "hosts"
+	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?parseTime=true",
+		config.String("username"),
+		config.String("password"),
+		config.Host("hosts"),
+		config.Int("port"),
+		config.String("database"))
+}
+
 func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig, operation string) {
 	t.Helper()
 
@@ -218,16 +230,8 @@ func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig,
 	seedCols := filterSeedColumns(t, excludedColumns)
 	primaryKey := seedPrimaryKey(conf)
 
-	var connStr, database string
-	config := conf.SourceBaseConfig
-	database = config.String("database")
-	// the mysql driver spells its single host "hosts"
-	connStr = fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?parseTime=true",
-		config.String("username"),
-		config.String("password"),
-		config.Host("hosts"),
-		config.Int("port"),
-		database)
+	database := conf.SourceBaseConfig.String("database")
+	connStr := sourceConnString(conf)
 	db, err := sqlx.ConnectContext(ctx, "mysql", connStr)
 	require.NoError(t, err, "failed to connect to  mysql")
 	defer func() {
@@ -892,4 +896,36 @@ var MySQLTypeMapping = map[string]string{
 	"unsigned tinyint":   "int",
 	"varbinary":          "binary",
 	"varchar":            "string",
+}
+
+// multiTableSource gives the multi-table CDC suite its tables in the suite's database. MySQL keeps
+// no acknowledged position of its own: olake's state file is the only one.
+var multiTableSource = &integration.MultiTableSource{
+	Exec: func(ctx context.Context, t *testing.T, conf *testutils.TestConfig, statements ...string) {
+		t.Helper()
+		db, err := sqlx.ConnectContext(ctx, "mysql", sourceConnString(conf))
+		require.NoError(t, err, "failed to connect to mysql")
+		defer func() { require.NoError(t, db.Close(), "failed to close mysql connection") }()
+		for _, statement := range statements {
+			_, err := db.ExecContext(ctx, statement)
+			require.NoError(t, err, "failed to execute %s", statement)
+		}
+	},
+	Rows: func(ctx context.Context, t *testing.T, conf *testutils.TestConfig, table string) map[string]string {
+		t.Helper()
+		db, err := sqlx.ConnectContext(ctx, "mysql", sourceConnString(conf))
+		require.NoError(t, err, "failed to connect to mysql")
+		defer func() { require.NoError(t, db.Close(), "failed to close mysql connection") }()
+		var rows []struct {
+			ID  int64  `db:"id"`
+			Val string `db:"val"`
+		}
+		require.NoError(t, db.SelectContext(ctx, &rows, fmt.Sprintf("SELECT id, val FROM %s", table)), "failed to read %s", table)
+		out := make(map[string]string, len(rows))
+		for _, row := range rows {
+			out[fmt.Sprint(row.ID)] = row.Val
+		}
+		return out
+	},
+	RetryCountKey: "backoff_retry_count",
 }

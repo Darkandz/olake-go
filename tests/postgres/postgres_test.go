@@ -171,6 +171,17 @@ func TestPostgres2PC(t *testing.T) {
 	cfg.Test2PCIntegration(t)
 }
 
+// TestPostgres2PCMultiTable runs one CDC sync over several tables, so every run ends in several
+// commits closed concurrently: all tables changing, max_threads 1 and above the table count, some
+// tables changing, one commit failing, the recovery after it, and a crash between the commits.
+func TestPostgres2PCMultiTable(t *testing.T) {
+	t.Parallel()
+	cfg := postgresBaseConfig(t)
+	cfg.MultiTableSource = multiTableSource
+	createReplicationSlot(t, cfg.TestConfig)
+	cfg.TestMultiTableCDC(t)
+}
+
 func TestPostgresIcebergPosIncremental(t *testing.T) {
 	t.Parallel()
 	cfg := postgresBaseConfig(t)

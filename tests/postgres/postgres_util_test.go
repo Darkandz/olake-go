@@ -25,7 +25,8 @@ const (
 // performance.TestHandler config and the perf operations below.
 var performanceCDCStreams = []string{"trips_cdc", "fhv_trips_cdc"}
 
-func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig, operation string) {
+// connectSource connects to the database the suite's source config points at; the caller closes it.
+func connectSource(ctx context.Context, t *testing.T, conf *testutils.TestConfig) *sqlx.DB {
 	t.Helper()
 
 	config := conf.SourceBaseConfig
@@ -43,8 +44,16 @@ func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig,
 		config.String("database"),
 		sslMode,
 	)
-	db, ok := sqlx.ConnectContext(ctx, "postgres", connStr)
-	require.NoError(t, ok, "failed to connect to postgres")
+	db, err := sqlx.ConnectContext(ctx, "postgres", connStr)
+	require.NoError(t, err, "failed to connect to postgres")
+	return db
+}
+
+func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig, operation string) {
+	t.Helper()
+
+	config := conf.SourceBaseConfig
+	db := connectSource(ctx, t, conf)
 	defer func() {
 		require.NoError(t, db.Close(), "failed to close postgres connection")
 	}()
@@ -613,4 +622,48 @@ var PostgresTypeMapping = map[string]string{
 	"varbit":           "string",
 	"varchar":          "string",
 	"xml":              "string",
+}
+
+// multiTableSource gives the multi-table CDC suite its tables in the suite's database and reads the
+// replication slot's acknowledged position.
+var multiTableSource = &integration.MultiTableSource{
+	Exec: func(ctx context.Context, t *testing.T, conf *testutils.TestConfig, statements ...string) {
+		t.Helper()
+		db := connectSource(ctx, t, conf)
+		defer func() { require.NoError(t, db.Close(), "failed to close postgres connection") }()
+		for _, statement := range statements {
+			_, err := db.ExecContext(ctx, statement)
+			require.NoError(t, err, "failed to execute %s", statement)
+		}
+	},
+	Rows: func(ctx context.Context, t *testing.T, conf *testutils.TestConfig, table string) map[string]string {
+		t.Helper()
+		db := connectSource(ctx, t, conf)
+		defer func() { require.NoError(t, db.Close(), "failed to close postgres connection") }()
+		var rows []struct {
+			ID  int64  `db:"id"`
+			Val string `db:"val"`
+		}
+		require.NoError(t, db.SelectContext(ctx, &rows, fmt.Sprintf("SELECT id, val FROM %s", table)), "failed to read %s", table)
+		out := make(map[string]string, len(rows))
+		for _, row := range rows {
+			out[fmt.Sprint(row.ID)] = row.Val
+		}
+		return out
+	},
+	AckedPosition: func(ctx context.Context, t *testing.T, conf *testutils.TestConfig) (string, bool) {
+		t.Helper()
+		db := connectSource(ctx, t, conf)
+		defer func() { require.NoError(t, db.Close(), "failed to close postgres connection") }()
+		var slot struct {
+			LSN    string `db:"lsn"`
+			Active bool   `db:"active"`
+		}
+		slotName := conf.SourceBaseConfig.Sub("update_method").String("replication_slot")
+		require.NoError(t, db.GetContext(ctx, &slot,
+			"SELECT confirmed_flush_lsn::text AS lsn, active FROM pg_replication_slots WHERE slot_name = $1", slotName),
+			"failed to read replication slot %s", slotName)
+		return slot.LSN, slot.Active
+	},
+	RetryCountKey: "retry_count",
 }

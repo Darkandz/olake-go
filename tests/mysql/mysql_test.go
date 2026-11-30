@@ -227,6 +227,16 @@ func TestMySQL2PC(t *testing.T) {
 	mysqlBaseConfig(t).Test2PCIntegration(t)
 }
 
+// TestMySQL2PCMultiTable runs one CDC sync over several tables, so every run ends in several
+// commits closed concurrently: all tables changing, max_threads 1 and above the table count, some
+// tables changing, one commit failing, the recovery after it, and a crash between the commits.
+func TestMySQL2PCMultiTable(t *testing.T) {
+	t.Parallel()
+	cfg := mysqlBaseConfig(t)
+	cfg.MultiTableSource = multiTableSource
+	cfg.TestMultiTableCDC(t)
+}
+
 func TestMySQLIcebergDV(t *testing.T) {
 	t.Parallel()
 	mysqlBaseConfig(t).TestIcebergDV(t)

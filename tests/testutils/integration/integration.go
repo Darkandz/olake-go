@@ -35,6 +35,7 @@ type TestHandler struct {
 	UpsertAddOp                      string
 	UpsertUpdateOp                   string
 	SkipTombstone                    bool
+	MultiTableSource                 *MultiTableSource // the driver's source access for TestMultiTableCDC; nil for drivers that do not run it
 }
 
 // reset table and add back data to the table, then reset the catalog so the scenario starts fresh
