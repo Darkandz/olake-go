@@ -498,10 +498,14 @@ func closeWriters(writers map[string]*destination.WriterThread, limit int, close
 				closeErr = errors.Join(closeErr, err)
 			}()
 			err = closeFn(streamID, w)
-			return nil
+			return err
 		})
 	}
-	_ = group.Wait()
+	// closeErr already joins every per-writer error (plus recovered panics); Wait's result is
+	// only a fallback for an error returned directly by a closure, so nothing gets duplicated.
+	if waitErr := group.Wait(); waitErr != nil && closeErr == nil {
+		closeErr = waitErr
+	}
 
 	return closeErr
 }
