@@ -21,25 +21,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// cleanupResult panics under the real handleWriterCleanup defer. An empty writer map is the no-op
+// cleanupResult panics under the real handleWriterCleanup defer. An empty set of CDC writers is the no-op
 // case of the switch, leaving the recovered panic as the only error; nil takes the default branch,
 // so the close half of the function contributes "unsupported writer type" on top of it.
 func cleanupResult(prior error, r any, threadID string, writer any) error {
 	err := prior
 	func() {
-		defer handleWriterCleanup(context.Background(), func() {}, &err, writer, 1, threadID, nil, nil)
+		defer handleWriterCleanup(context.Background(), func() {}, &err, writer, threadID, nil, nil)
 		panic(r)
 	}()
 	return err
 }
 
-// writerArg picks the switch case a test wants: nil for the default branch, otherwise an empty
-// map, which closes nothing.
+// writerArg picks the switch case a test wants: nil for the default branch, otherwise CDC writers
+// with an empty map, which closes nothing.
 func writerArg(nilWriter bool) any {
 	if nilWriter {
 		return nil
 	}
-	return map[string]*destination.WriterThread{}
+	return cdcWriters{writers: map[string]*destination.WriterThread{}, closeLimit: 1}
 }
 
 func networkReset() error {
@@ -1020,7 +1020,7 @@ func runWriterCleanup(ctx context.Context, writers map[string]*destination.Write
 	defer cancel()
 	var canceled atomic.Bool
 	var err error
-	handleWriterCleanup(ctx, func() { canceled.Store(true); cancel() }, &err, writers, limit, "", &mtState, nil)
+	handleWriterCleanup(ctx, func() { canceled.Store(true); cancel() }, &err, cdcWriters{writers: writers, closeLimit: limit}, "", &mtState, nil)
 	return canceled.Load(), err
 }
 

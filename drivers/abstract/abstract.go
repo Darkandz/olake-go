@@ -379,18 +379,24 @@ func generateThreadID(streamID, hash string) string {
 	return fmt.Sprintf("%s_%s", streamID, suffix)
 }
 
+// cdcWriters are the writers of one CDC change stream, keyed by stream ID, and how many of them
+// handleWriterCleanup closes at once (values below 1 close them one at a time).
+type cdcWriters struct {
+	writers    map[string]*destination.WriterThread
+	closeLimit int
+}
+
 // handleWriterCleanup is a helper that creates a defer function for common writer cleanup operations
 // It handles writer close (single or multiple), panic recovery, and calls the provided postProcess function
 // The err parameter should be a pointer to the error variable that will be returned from the function
 // The cancel parameter is used to cancel the context when an error occurs, so other threads can detect the failure
 // The writer parameter can be either:
 //   - *destination.WriterThread for a single writer
-//   - map[string]*destination.WriterThread for multiple writers keyed by stream ID
+//   - cdcWriters for the writers of a CDC change stream, closed up to their closeLimit at once
 //
-// closeLimit bounds how many writers of a map are closed at once; values below 1 close them one at a time.
 // A close that fails or panics sets *err and cancels ctx once every close has returned, so a deferred
 // step that checks ctx (CDC's PostCDC ack) does not run as if the run had succeeded.
-func handleWriterCleanup(ctx context.Context, cancel context.CancelFunc, err *error, writer any, closeLimit int, threadID string, mtState *any, dedupInserts *bool) {
+func handleWriterCleanup(ctx context.Context, cancel context.CancelFunc, err *error, writer any, threadID string, mtState *any, dedupInserts *bool) {
 	if r := recover(); r != nil {
 		// panic is classified as internal error
 		*err = utils.Ternary(*err == nil,
@@ -439,9 +445,9 @@ func handleWriterCleanup(ctx context.Context, cancel context.CancelFunc, err *er
 			mtStateValue = *mtState
 		}
 		closeErr = closeWriter(w, mtStateValue)
-	case map[string]*destination.WriterThread:
+	case cdcWriters:
 		// Multiple writers keyed by stream ID
-		closeErr = closeWriters(w, closeLimit, func(streamID string, inserter *destination.WriterThread) error {
+		closeErr = closeWriters(w.writers, w.closeLimit, func(streamID string, inserter *destination.WriterThread) error {
 			var mtStateValue any
 			if mtState != nil {
 				if mtStateValueByStream, ok := (*mtState).(map[string]any); ok {
