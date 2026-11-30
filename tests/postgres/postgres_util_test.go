@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"strings"
@@ -625,7 +626,7 @@ var PostgresTypeMapping = map[string]string{
 }
 
 // multiTableSource gives the multi-table CDC suite its tables in the suite's database and reads the
-// replication slot's acknowledged position.
+// LSN out of olake's state and the replication slot's acknowledged position.
 var multiTableSource = &integration.MultiTableSource{
 	Exec: func(ctx context.Context, t *testing.T, conf *testutils.TestConfig, statements ...string) {
 		t.Helper()
@@ -664,6 +665,17 @@ var multiTableSource = &integration.MultiTableSource{
 			"SELECT confirmed_flush_lsn::text AS lsn, active FROM pg_replication_slots WHERE slot_name = $1", slotName),
 			"failed to read replication slot %s", slotName)
 		return slot.LSN, slot.Active
+	},
+	// SavedPosition reads the LSN, the whole of the Postgres global state (waljs.WALState in
+	// drivers/postgres/internal/waljs).
+	SavedPosition: func(t *testing.T, globalState json.RawMessage) string {
+		t.Helper()
+		var global struct {
+			LSN string `json:"lsn"`
+		}
+		require.NoError(t, json.Unmarshal(globalState, &global), "failed to parse the postgres global state %s", globalState)
+		require.NotEmpty(t, global.LSN, "the postgres global state has no lsn: %s", globalState)
+		return global.LSN
 	},
 	RetryCountKey: "retry_count",
 }

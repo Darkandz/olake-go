@@ -64,6 +64,12 @@ type MultiTableSource struct {
 	// acknowledged (the replication slot's confirmed_flush_lsn on Postgres) and whether a
 	// connection still holds it. Nil for a source whose only position is olake's state file.
 	AckedPosition func(ctx context.Context, t *testing.T, cfg *testutils.TestConfig) (position string, active bool)
+	// SavedPosition reads the source position out of global.state of olake's state file (the LSN on
+	// Postgres; the binlog file and offset, and the GTID set when there is one, on MySQL) and returns
+	// it in a form two positions compare by. It fails the test when the position is missing. The rest
+	// of the global state is metadata a run may rewrite or re-serialize without moving the position
+	// (a server id, cached table schemas), so the suite compares only what this returns.
+	SavedPosition func(t *testing.T, globalState json.RawMessage) string
 	// RetryCountKey is the key of the driver's retry count in source.json. The failure step sets it
 	// to 1, the lowest a config can ask for (0 means the default of 3), so the run fails after one
 	// retry instead of three; every other step removes the key, so those runs get the default.
@@ -85,6 +91,7 @@ type multiTableRun struct {
 func (th *TestHandler) TestMultiTableCDC(t *testing.T) {
 	ctx := t.Context()
 	require.NotNil(t, th.MultiTableSource, "the driver must set MultiTableSource to run the multi-table CDC suite")
+	require.NotNil(t, th.MultiTableSource.SavedPosition, "the driver must set MultiTableSource.SavedPosition to run the multi-table CDC suite")
 	require.NoError(t, th.IsolateDestinationDB(), "failed to give the multi-table CDC suite its own destination namespace")
 
 	variants := []struct {
@@ -484,9 +491,11 @@ func (m *multiTableRun) fullTableName(table string) string {
 	return fmt.Sprintf("%s.%s.%s", testutils.IcebergCatalog, m.th.DestinationDB, table)
 }
 
-// position reads the source position olake saved (global.state of the state file: the LSN, or the
-// binlog position) and, when the source keeps one, the position the source acknowledged. The rest of
-// the global state (the list of streams) is rewritten in map order by every run, so it is left out.
+// position reads the source position olake saved, as the driver's SavedPosition extracts it from
+// global.state of the state file, and, when the source keeps one, the position the source
+// acknowledged. Only the position is compared: the rest of the state file (the list of streams, and
+// metadata inside global.state such as MySQL's cached table schemas) may be rewritten or re-ordered
+// by a run that did not move the position.
 func (m *multiTableRun) position(ctx context.Context, t *testing.T) (state, ack string) {
 	t.Helper()
 	var doc struct {
@@ -496,13 +505,14 @@ func (m *multiTableRun) position(ctx context.Context, t *testing.T) (state, ack 
 	}
 	require.NoError(t, testutils.UnmarshalFile(m.th.GetFilePath("state.json"), &doc, false), "failed to read state.json")
 	require.Truef(t, doc.Global != nil && len(doc.Global.State) > 0, "state.json has no global source position")
-	global := doc.Global.State
+	state = m.source.SavedPosition(t, doc.Global.State)
 	if m.source.AckedPosition != nil {
 		ack, _ = m.source.AckedPosition(ctx, t, m.th.TestConfig)
 	}
-	return string(global), ack
+	return state, ack
 }
 
+// requirePositionUnchanged checks that the run neither saved nor acknowledged a new source position.
 func (m *multiTableRun) requirePositionUnchanged(ctx context.Context, t *testing.T, stateBefore, ackBefore string) {
 	t.Helper()
 	state, ack := m.position(ctx, t)
@@ -510,6 +520,8 @@ func (m *multiTableRun) requirePositionUnchanged(ctx context.Context, t *testing
 	require.Equal(t, ackBefore, ack, "the source position was acknowledged although a table did not commit")
 }
 
+// requirePositionAdvanced checks that the run saved a source position other than stateBefore; a
+// rewrite of the global state that leaves the position where it was does not count.
 func (m *multiTableRun) requirePositionAdvanced(ctx context.Context, t *testing.T, stateBefore string) {
 	t.Helper()
 	state, _ := m.position(ctx, t)

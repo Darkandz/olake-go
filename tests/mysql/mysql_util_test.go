@@ -2,6 +2,7 @@ package mysql
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
@@ -898,8 +899,9 @@ var MySQLTypeMapping = map[string]string{
 	"varchar":            "string",
 }
 
-// multiTableSource gives the multi-table CDC suite its tables in the suite's database. MySQL keeps
-// no acknowledged position of its own: olake's state file is the only one.
+// multiTableSource gives the multi-table CDC suite its tables in the suite's database and reads the
+// binlog position out of olake's state. MySQL keeps no acknowledged position of its own: olake's
+// state file is the only one.
 var multiTableSource = &integration.MultiTableSource{
 	Exec: func(ctx context.Context, t *testing.T, conf *testutils.TestConfig, statements ...string) {
 		t.Helper()
@@ -926,6 +928,29 @@ var multiTableSource = &integration.MultiTableSource{
 			out[fmt.Sprint(row.ID)] = row.Val
 		}
 		return out
+	},
+	// SavedPosition reads state.position and, when the checkpoint is a GTID one, state.gtid_set
+	// (binlog.Binlog in drivers/mysql/internal/binlog). server_id, server_uuid and the schemas the
+	// information_schema fallback caches are left out: they are not the position.
+	SavedPosition: func(t *testing.T, globalState json.RawMessage) string {
+		t.Helper()
+		var global struct {
+			State struct {
+				Position struct {
+					Name string `json:"Name"`
+					Pos  uint32 `json:"Pos"`
+				} `json:"position"`
+				GTIDSet *string `json:"gtid_set"`
+			} `json:"state"`
+		}
+		require.NoError(t, json.Unmarshal(globalState, &global), "failed to parse the mysql global state %s", globalState)
+		position := global.State.Position
+		require.Truef(t, position.Name != "" || global.State.GTIDSet != nil, "the mysql global state has no binlog position: %s", globalState)
+		saved := fmt.Sprintf("%s:%d", position.Name, position.Pos)
+		if global.State.GTIDSet != nil {
+			saved += " gtid_set=" + *global.State.GTIDSet
+		}
+		return saved
 	},
 	RetryCountKey: "backoff_retry_count",
 }
