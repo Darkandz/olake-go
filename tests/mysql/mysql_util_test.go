@@ -209,8 +209,6 @@ func updateRowQuery(table string, cols []seedColumn, primaryKey string) string {
 	return fmt.Sprintf("UPDATE %s SET %s WHERE id = 1", table, strings.Join(sets, ", "))
 }
 
-// ExecuteQuery executes MySQL queries for testing based on the operation type. Columns named in
-// conf.SeedExcludedColumns are left out of the seed DDL and DML entirely.
 // sourceConnString is the DSN of the database the suite's source config points at.
 func sourceConnString(conf *testutils.TestConfig) string {
 	config := conf.SourceBaseConfig
@@ -223,6 +221,8 @@ func sourceConnString(conf *testutils.TestConfig) string {
 		config.String("database"))
 }
 
+// ExecuteQuery executes MySQL queries for testing based on the operation type. Columns named in
+// conf.SeedExcludedColumns are left out of the seed DDL and DML entirely.
 func ExecuteQuery(ctx context.Context, t *testing.T, conf *testutils.TestConfig, operation string) {
 	t.Helper()
 

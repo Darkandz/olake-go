@@ -27,9 +27,17 @@ import (
 //  4. only some tables change
 //  5. one table's commit fails: the run fails, the source position is neither acknowledged nor
 //     saved, and the tables that did commit hold exactly their new rows
-//  6. the next run after that failure recovers: every table matches the source
+//  6. the source changes again before the run that recovers from that failure: the recovery run
+//     brings the failed table to the position the failed run read up to and leaves the committed
+//     tables alone, and the run after it applies the changes made in between
 //  7. the process dies after some tables committed and before another did: the next run finishes
 //     the uncommitted table without losing or duplicating a row
+//
+// The steps run with equality deletes on both Iceberg writers, and with deletion vectors on the
+// Arrow writer: there every commit is followed by a commit of the stream's table index, and after
+// the failure in step 5 and the crash in step 7 the next run must rebuild that index from the table.
+// After every step no id may have more than one live row and every table must match the source row
+// for row, so a lost change, a duplicate or a deleted row coming back fails the step.
 //
 // Faults are injected in the Iceberg JDBC catalog, which is where a table's commit becomes visible:
 // a test trigger on the catalog's iceberg_tables, armed for ONE table, either rejects that table's
@@ -67,36 +75,42 @@ type multiTableRun struct {
 	th     *TestHandler
 	source *MultiTableSource
 	tables []string
-	round  int
+	// updateType is the stream's update_type, "eq" or "dv"
+	updateType string
+	round      int
 }
 
-// TestMultiTableCDC runs the multi-table CDC steps over both Iceberg writers.
+// TestMultiTableCDC runs the multi-table CDC steps with equality deletes over both Iceberg writers
+// and with deletion vectors over the Arrow writer.
 func (th *TestHandler) TestMultiTableCDC(t *testing.T) {
 	ctx := t.Context()
 	require.NotNil(t, th.MultiTableSource, "the driver must set MultiTableSource to run the multi-table CDC suite")
 	require.NoError(t, th.IsolateDestinationDB(), "failed to give the multi-table CDC suite its own destination namespace")
 
-	writerTypes := []struct {
-		name     string
-		useArrow bool
+	variants := []struct {
+		writer     string
+		useArrow   bool
+		updateType string
 	}{
-		{"Legacy", false},
-		{"Arrow", true},
+		{"Legacy", false, "eq"},
+		{"Arrow", true, "eq"},
+		{"Arrow", true, "dv"},
 	}
-	for _, wt := range writerTypes {
-		t.Run(fmt.Sprintf("Iceberg (%s) multi-table CDC", wt.name), func(t *testing.T) {
-			if err := th.IcebergWriter(ctx, t, "", wt.useArrow, func(ctx context.Context, t *testing.T, _ string) error {
-				th.multiTableCDC(ctx, t)
+	for _, v := range variants {
+		name := fmt.Sprintf("Iceberg (%s, %s) multi-table CDC", v.writer, v.updateType)
+		t.Run(name, func(t *testing.T) {
+			if err := th.IcebergWriter(ctx, t, "", v.useArrow, func(ctx context.Context, t *testing.T, _ string) error {
+				th.multiTableCDC(ctx, t, v.updateType)
 				return nil
 			}); err != nil {
-				t.Fatalf("Iceberg (%s) multi-table CDC failed: %v", wt.name, err)
+				t.Fatalf("%s failed: %v", name, err)
 			}
 		})
 	}
 }
 
-func (th *TestHandler) multiTableCDC(ctx context.Context, t *testing.T) {
-	m := &multiTableRun{th: th, source: th.MultiTableSource}
+func (th *TestHandler) multiTableCDC(ctx context.Context, t *testing.T, updateType string) {
+	m := &multiTableRun{th: th, source: th.MultiTableSource, updateType: updateType}
 	for i := range MultiTableCount {
 		m.tables = append(m.tables, testutils.Combine("mt_cdc", th.Suite, fmt.Sprint(i)))
 	}
@@ -161,15 +175,31 @@ func (th *TestHandler) multiTableCDC(ctx context.Context, t *testing.T) {
 			require.Equal(t, failTableBefore, m.destinationRows(ctx, t, failTable), "%s took rows from a commit that failed", failTable)
 			m.requireMatchesSource(ctx, t, without(m.tables, failTable)...)
 		}},
-		{"6 recovery after the failed commit: next run matches the source", func(t *testing.T) {
+		{"6 source changes before the recovery: recovery stops at the failed run's position, the next run applies the gap", func(t *testing.T) {
 			m.setSourceConfig(t, 2*MultiTableCount, 0)
 			stateBefore, _ := m.position(ctx, t)
-			// the recovery run: the failed table catches up to the position the others committed
+			// Nothing changed in the source since step 5 started its run, so this is the source as of
+			// the position that run read up to; step 5 checked the other tables committed exactly that.
+			atFailedRun := m.sourceRows(ctx, t, m.tables...)
+			committed := without(m.tables, failTable)
+
+			// changes the failed run never read, made before the run that recovers from it
+			m.change(ctx, t, m.tables)
+
+			// the recovery run: the failed table catches up to the position the others committed and
+			// stops there; the committed tables take nothing, not even the changes made since
+			m.sync(ctx, t, true)
+			m.requireNoDuplicates(ctx, t, m.tables...)
+			require.Equal(t, atFailedRun, m.destinationRows(ctx, t, m.tables...),
+				"after the recovery %s must match the source as of the failed run and %s must be unchanged",
+				failTable, strings.Join(committed, ", "))
+			m.requirePositionAdvanced(ctx, t, stateBefore)
+
+			// the next run is an ordinary one and applies the changes made before the recovery
+			stateBefore, _ = m.position(ctx, t)
 			m.sync(ctx, t, true)
 			m.requireMatchesSource(ctx, t, m.tables...)
 			m.requirePositionAdvanced(ctx, t, stateBefore)
-			// and the run after it is an ordinary one again
-			m.syncChangesAndVerify(ctx, t, m.tables)
 		}},
 		{"7 crash mid-commit: next run finishes the uncommitted table", func(t *testing.T) {
 			m.setSourceConfig(t, 2*MultiTableCount, 0)
@@ -217,7 +247,7 @@ func (m *multiTableRun) reset(ctx context.Context, t *testing.T) {
 
 	cdcColumns, err := m.olakeColumns()
 	require.NoError(t, err, "failed to read the driver's olake columns from its catalog template")
-	require.NoError(t, th.Catalog().Write(multiTableCatalogDoc(th.Namespace, th.DestinationDB, m.tables, cdcColumns)), "failed to write the multi-table catalog")
+	require.NoError(t, th.Catalog().Write(multiTableCatalogDoc(th.Namespace, th.DestinationDB, m.updateType, m.tables, cdcColumns)), "failed to write the multi-table catalog")
 	require.NoError(t, os.RemoveAll(th.tableIndexHostDir()), "failed to clear the table index")
 	require.NoError(t, os.RemoveAll(th.GetFilePath("state.json")), "failed to clear the state")
 }
@@ -262,10 +292,10 @@ func (m *multiTableRun) olakeColumns() (map[string]interface{}, error) {
 	return columns, nil
 }
 
-// multiTableCatalogDoc selects every table under CDC, keyed on id, in the suite's destination
-// namespace. destination_database is set on the stream, as in dvCatalogDoc: a catalog written
+// multiTableCatalogDoc selects every table under CDC, keyed on id, with the given update_type, in the
+// suite's destination namespace. destination_database is set on the stream, as in dvCatalogDoc: a catalog written
 // directly gets nothing from --destination-database-prefix.
-func multiTableCatalogDoc(namespace, destinationDB string, tables []string, olakeColumns map[string]interface{}) map[string]interface{} {
+func multiTableCatalogDoc(namespace, destinationDB, updateType string, tables []string, olakeColumns map[string]interface{}) map[string]interface{} {
 	properties := map[string]interface{}{
 		"id":  map[string]interface{}{"type": []interface{}{"integer_small"}, "destination_column_name": "id"},
 		"val": map[string]interface{}{"type": []interface{}{"string", "null"}, "destination_column_name": "val"},
@@ -291,6 +321,7 @@ func multiTableCatalogDoc(namespace, destinationDB string, tables []string, olak
 		})
 		selected = append(selected, map[string]interface{}{
 			"stream_name":          table,
+			"update_type":          updateType,
 			"partition_regex":      "",
 			"normalization":        true,
 			"append_mode":          false,
@@ -351,6 +382,14 @@ func (m *multiTableRun) syncChangesAndVerify(ctx context.Context, t *testing.T, 
 	m.sync(ctx, t, true)
 	m.requireMatchesSource(ctx, t, m.tables...)
 	m.requirePositionAdvanced(ctx, t, stateBefore)
+	if m.updateType == "dv" {
+		// every round updates and deletes rows already in the table, which only a vector can retire
+		spark := getSparkSession(ctx, t)
+		for _, table := range tables {
+			require.Greaterf(t, countDeleteFilesByFormat(ctx, t, spark, m.fullTableName(table), 1, "PUFFIN"), int64(0),
+				"%s retired changed rows without a deletion vector", table)
+		}
+	}
 	if m.source.AckedPosition != nil {
 		ack, _ := m.source.AckedPosition(ctx, t, m.th.TestConfig)
 		require.NotEqualf(t, ackBefore, ack, "the source position was not acknowledged after a successful run")
@@ -371,6 +410,19 @@ func (m *multiTableRun) trySync(ctx context.Context, t *testing.T) error {
 // the source row for row, and that no id has more than one row in the destination.
 func (m *multiTableRun) requireMatchesSource(ctx context.Context, t *testing.T, tables ...string) {
 	t.Helper()
+	m.requireNoDuplicates(ctx, t, tables...)
+	for _, table := range tables {
+		require.Equal(t, m.source.Rows(ctx, t, m.th.TestConfig, table), m.destinationRows(ctx, t, table)[table],
+			"%s: destination does not match the source", table)
+	}
+	t.Logf("destination matches the source in %s", strings.Join(tables, ", "))
+}
+
+// requireNoDuplicates checks that no id has more than one row in each table and, with deletion
+// vectors, that the table is a format-version 3 table without equality deletes whose data files have
+// at most one live vector each.
+func (m *multiTableRun) requireNoDuplicates(ctx context.Context, t *testing.T, tables ...string) {
+	t.Helper()
 	spark := getSparkSession(ctx, t)
 	for _, table := range tables {
 		fullTableName := m.fullTableName(table)
@@ -378,10 +430,23 @@ func (m *multiTableRun) requireMatchesSource(ctx context.Context, t *testing.T, 
 		duplicates := countSpark(ctx, t, spark, fmt.Sprintf(
 			"SELECT count(*) AS cnt FROM (SELECT id FROM %s GROUP BY id HAVING count(*) > 1)", fullTableName))
 		require.Equalf(t, int64(0), duplicates, "%s has ids with more than one row in the destination", table)
-		require.Equal(t, m.source.Rows(ctx, t, m.th.TestConfig, table), m.destinationRows(ctx, t, table)[table],
-			"%s: destination does not match the source", table)
+		if m.updateType == "dv" {
+			require.Equalf(t, int64(3), formatVersion(ctx, t, spark, fullTableName), "%s is not a deletion-vector (v3) table", table)
+			require.Equalf(t, int64(0), countDeleteFiles(ctx, t, spark, fullTableName, 2), "%s has equality delete files in dv mode", table)
+			require.Equalf(t, int64(0), duplicateVectorCount(ctx, t, spark, fullTableName),
+				"%s has data files with more than one live deletion vector", table)
+		}
 	}
-	t.Logf("destination matches the source in %s", strings.Join(tables, ", "))
+}
+
+// sourceRows reads each table's source rows as table -> id -> val, the shape destinationRows returns.
+func (m *multiTableRun) sourceRows(ctx context.Context, t *testing.T, tables ...string) map[string]map[string]string {
+	t.Helper()
+	out := make(map[string]map[string]string, len(tables))
+	for _, table := range tables {
+		out[table] = m.source.Rows(ctx, t, m.th.TestConfig, table)
+	}
+	return out
 }
 
 // destinationRows reads each table's live rows (those not marked deleted) as table -> id -> val.
