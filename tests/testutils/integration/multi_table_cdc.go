@@ -1,11 +1,9 @@
 package integration
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -97,7 +95,6 @@ func (th *TestHandler) TestMultiTableCDC(t *testing.T) {
 	require.NotNil(t, th.MultiTableSource, "the driver must set MultiTableSource to run the multi-table CDC suite")
 	require.NotNil(t, th.MultiTableSource.SavedPosition, "the driver must set MultiTableSource.SavedPosition to run the multi-table CDC suite")
 	require.NoError(t, th.IsolateDestinationDB(), "failed to give the multi-table CDC suite its own destination namespace")
-	useCatalogFaults(t)
 
 	variants := []struct {
 		writer     string
@@ -179,7 +176,7 @@ func (th *TestHandler) multiTableCDC(ctx context.Context, t *testing.T, updateTy
 			m.change(ctx, t, m.tables)
 			fault := m.installCatalogFault(ctx, t, failTable, catalogFaultReject)
 			err := m.trySync(ctx, t)
-			fault.remove(ctx, t)
+			require.NoError(t, fault.remove(ctx, t), "failed to remove the catalog fault on %s", failTable)
 
 			require.NotNil(t, err, "the sync must fail when %s cannot commit", failTable)
 			require.Containsf(t, err.Error(), injectedCommitFailure, "the sync failed, but not on the injected commit failure")
@@ -569,196 +566,29 @@ const (
 // a commit to it does: only that row is affected, every other table (this suite's or a concurrent
 // suite's) commits as usual.
 //
-// The trigger that reads the fault table lives as long as some suite uses it (useCatalogFaults), so
-// arming and disarming a fault never runs DDL on iceberg_tables: CREATE/DROP TRIGGER takes a lock
-// that would queue behind a commit some other suite's fault is holding, and every commit of every
-// suite would then queue behind it. With no row in the fault table the trigger does nothing.
+// The trigger on iceberg_tables that reads the fault table exists exactly while the table has a
+// row: arming a fault creates the table, function and trigger if they are missing and inserts the
+// row; disarming deletes the row and, if no row is left, drops the trigger, function and table.
+// Both run in one transaction under catalogFaultLock, so suites arming and disarming at the same
+// time see a consistent count.
+//
+// This cannot deadlock. CREATE/DROP TRIGGER locks iceberg_tables against every commit, so it waits
+// for commits in flight and new commits wait for it; but it only runs when the fault table is
+// empty, i.e. no suite has a fault armed, so no commit is being held by the trigger at that moment
+// (a fault's own held commit is ended before its row is deleted, see remove). The DDL therefore
+// waits only for ordinary commits, which take milliseconds. lock_timeout is a backstop: if that
+// ever stops being true, arming or disarming fails after it instead of stalling every commit.
 type catalogFault struct {
 	namespace, table string
 	marker           string // application_name a held commit reports
 }
 
-// Advisory lock keys in the catalog database. catalogFaultUsersLock is held in shared mode by every
-// suite that uses the fault trigger, for as long as it does; catalogFaultInstallLock serializes
-// suites installing the trigger at the same time.
-const (
-	catalogFaultUsersLock   = "hashtext('olake_it_catalog_fault_users')"
-	catalogFaultInstallLock = "hashtext('olake_it_catalog_fault_install')"
-)
+// catalogFaultLock is the advisory lock key, in the catalog database, that serializes arming and
+// disarming faults across suites.
+const catalogFaultLock = "hashtext('olake_it_catalog_faults')"
 
-// useCatalogFaults registers the suite as a user of the catalog fault trigger, installs the trigger,
-// and on cleanup unregisters the suite and drops the trigger, its function and the fault table if
-// no other suite is registered.
-//
-// A registration is a shared advisory lock held by a psql session that lives as long as the suite,
-// so it ends with the session however the suite ends: a crashed run leaves no registration behind.
-// The drop runs only after taking the same lock exclusively, so it never runs while another suite
-// (whose fault might be holding a commit) is registered, and a suite starting meanwhile waits for
-// the drop to finish and then installs the trigger again. A drop that still cannot get its lock on
-// iceberg_tables (another test's commit in flight) gives up after lock_timeout instead of queueing
-// every commit behind it, and is retried; if it keeps failing the objects stay for the next run.
-func useCatalogFaults(t *testing.T) {
-	t.Helper()
-	// t.Context() is canceled before cleanups run, and the registration must outlive it
-	ctx := context.WithoutCancel(t.Context())
-	session, err := registerCatalogFaultUser(ctx)
-	require.NoError(t, err, "failed to register the suite as a user of the catalog fault trigger")
-	t.Cleanup(func() {
-		if err := session.close(); err != nil {
-			t.Logf("catalog fault registration session ended with: %v", err)
-		}
-		dropCatalogFaultTrigger(ctx, t)
-	})
-	require.NoError(t, installCatalogFaultTrigger(ctx), "failed to install the catalog fault trigger")
-}
-
-// catalogFaultUser is the psql session holding a suite's registration; closing its stdin ends it.
-type catalogFaultUser struct {
-	cmd   *exec.Cmd
-	stdin io.WriteCloser
-}
-
-func registerCatalogFaultUser(ctx context.Context) (*catalogFaultUser, error) {
-	// -i: the session reads its stdin, so it ends when the suite closes it or its process dies
-	cmd := exec.CommandContext(ctx, "docker", "exec", "-i", icebergCatalogContainer,
-		"psql", "-U", "iceberg", "-d", "iceberg", "-X", "-q", "-t", "-A", "-v", "ON_ERROR_STOP=1")
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	cmd.Stderr = cmd.Stdout // errors end up in the lines read below
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	user := &catalogFaultUser{cmd: cmd, stdin: stdin}
-	if _, err := fmt.Fprintf(stdin, "SELECT pg_advisory_lock_shared(%s);\nSELECT 'registered';\n", catalogFaultUsersLock); err != nil {
-		_ = user.close()
-		return nil, err
-	}
-	// the shared lock waits only for a drop in progress; wait at most a few minutes for it
-	registered := make(chan error, 1)
-	go func() {
-		var lines []string
-		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			if line := strings.TrimSpace(scanner.Text()); line == "registered" {
-				registered <- nil
-				_, _ = io.Copy(io.Discard, stdout)
-				return
-			} else if line != "" {
-				lines = append(lines, line)
-			}
-		}
-		registered <- fmt.Errorf("the registration session ended: %s", strings.Join(lines, "; "))
-	}()
-	select {
-	case err = <-registered:
-	case <-time.After(3 * time.Minute):
-		err = fmt.Errorf("timed out waiting for the shared lock on %s", catalogFaultUsersLock)
-	}
-	if err != nil {
-		_ = user.close()
-		return nil, err
-	}
-	return user, nil
-}
-
-func (u *catalogFaultUser) close() error {
-	_ = u.stdin.Close()
-	done := make(chan error, 1)
-	go func() { done <- u.cmd.Wait() }()
-	select {
-	case err := <-done:
-		return err
-	case <-time.After(30 * time.Second):
-		_ = u.cmd.Process.Kill()
-		return <-done
-	}
-}
-
-// catalogFaultInUse is the notice dropCatalogFaultTrigger's SQL raises when another suite is registered.
-const catalogFaultInUse = "olake-it: catalog fault trigger still in use"
-
-// dropCatalogFaultTrigger drops the fault trigger, its function and the fault table if no suite is
-// registered. Commits a crashed run's fault may still hold are ended first: with no suite
-// registered, nothing is waiting for them. Failures are logged, never fatal: the objects are
-// harmless when left, and the next suite to finish drops them.
-func dropCatalogFaultTrigger(ctx context.Context, t *testing.T) {
-	t.Helper()
-	query := fmt.Sprintf(`
-		DO $drop$
-		BEGIN
-			IF NOT pg_try_advisory_xact_lock(%s) THEN
-				RAISE NOTICE '%s';
-				RETURN;
-			END IF;
-			PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name LIKE 'olake-it-hold:%%';
-			PERFORM set_config('lock_timeout', '10s', true);
-			DROP TRIGGER IF EXISTS olake_it_catalog_fault ON iceberg_tables;
-			DROP FUNCTION IF EXISTS olake_it_catalog_fault();
-			DROP TABLE IF EXISTS olake_it_catalog_faults;
-		END
-		$drop$;`, catalogFaultUsersLock, catalogFaultInUse)
-	for attempt := 1; ; attempt++ {
-		out, err := catalogSQL(ctx, query)
-		switch {
-		case err == nil && strings.Contains(out, catalogFaultInUse):
-			t.Logf("catalog fault trigger left in place: another suite still uses it")
-			return
-		case err == nil:
-			t.Logf("catalog fault trigger dropped")
-			return
-		case attempt == 3:
-			t.Logf("failed to drop the catalog fault trigger, leaving it for the next run: %v", err)
-			return
-		}
-		t.Logf("failed to drop the catalog fault trigger (attempt %d), retrying: %v", attempt, err)
-		time.Sleep(5 * time.Second)
-	}
-}
-
-// installCatalogFaultTrigger creates the fault table, its trigger function and the trigger on
-// iceberg_tables, unless they exist. Serialized by an advisory lock, for suites starting together.
-func installCatalogFaultTrigger(ctx context.Context) error {
-	_, err := catalogSQL(ctx, fmt.Sprintf(`
-		DO $install$
-		BEGIN
-			PERFORM pg_advisory_xact_lock(%s);
-			CREATE TABLE IF NOT EXISTS olake_it_catalog_faults (
-				table_namespace TEXT NOT NULL,
-				table_name      TEXT NOT NULL,
-				action          TEXT NOT NULL,
-				marker          TEXT NOT NULL,
-				PRIMARY KEY (table_namespace, table_name)
-			);
-			CREATE OR REPLACE FUNCTION olake_it_catalog_fault() RETURNS trigger LANGUAGE plpgsql AS $fault$
-			DECLARE
-				fault RECORD;
-			BEGIN
-				SELECT action, marker INTO fault FROM olake_it_catalog_faults
-					WHERE table_namespace = OLD.table_namespace AND table_name = OLD.table_name;
-				IF FOUND THEN
-					IF fault.action = 'reject' THEN
-						RAISE EXCEPTION '%s on %%.%%', OLD.table_namespace, OLD.table_name;
-					END IF;
-					PERFORM set_config('application_name', fault.marker, true);
-					PERFORM pg_sleep(3600);
-				END IF;
-				RETURN NEW;
-			END
-			$fault$;
-			IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'olake_it_catalog_fault' AND tgrelid = 'iceberg_tables'::regclass) THEN
-				CREATE TRIGGER olake_it_catalog_fault BEFORE UPDATE ON iceberg_tables
-					FOR EACH ROW EXECUTE FUNCTION olake_it_catalog_fault();
-			END IF;
-		END
-		$install$;`, catalogFaultInstallLock, injectedCommitFailure))
-	return err
-}
+// catalogFaultTriggerNotice is the notice arming and disarming raise when they create or drop the trigger.
+const catalogFaultTriggerNotice = "olake-it: catalog fault trigger"
 
 func (m *multiTableRun) installCatalogFault(ctx context.Context, t *testing.T, table string, action catalogFaultAction) *catalogFault {
 	t.Helper()
@@ -770,47 +600,114 @@ func (m *multiTableRun) installCatalogFault(ctx context.Context, t *testing.T, t
 	// application_name is cut at 63 bytes, and a cut marker would never be found
 	require.LessOrEqualf(t, len(fault.marker), 63, "catalog fault marker %q is too long", fault.marker)
 	// A leftover from an aborted run would hold the catalog row or fail an unrelated commit.
-	fault.remove(ctx, t)
-	t.Cleanup(func() { fault.remove(context.WithoutCancel(ctx), t) })
-	_, err := catalogSQL(ctx, fmt.Sprintf(
-		"INSERT INTO olake_it_catalog_faults (table_namespace, table_name, action, marker) VALUES ('%s', '%s', '%s', '%s')",
+	require.NoError(t, fault.remove(ctx, t), "failed to clear a leftover catalog fault on %s", table)
+	// A step that fails between arming and disarming leaves the fault (and the trigger) behind
+	// unless the cleanup removes it; after a normal disarm this is a no-op. It only logs, since the
+	// catalog may be gone by then.
+	t.Cleanup(func() {
+		if err := fault.remove(context.WithoutCancel(ctx), t); err != nil {
+			t.Logf("failed to remove the catalog fault on %s.%s in cleanup: %v", fault.namespace, fault.table, err)
+		}
+	})
+	out, err := catalogSQL(ctx, fmt.Sprintf(`
+		DO $arm$
+		BEGIN
+			PERFORM pg_advisory_xact_lock(%s);
+			PERFORM set_config('lock_timeout', '30s', true);
+			CREATE TABLE IF NOT EXISTS olake_it_catalog_faults (
+				table_namespace TEXT NOT NULL,
+				table_name      TEXT NOT NULL,
+				action          TEXT NOT NULL,
+				marker          TEXT NOT NULL,
+				PRIMARY KEY (table_namespace, table_name)
+			);
+			IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'olake_it_catalog_fault' AND tgrelid = 'iceberg_tables'::regclass) THEN
+				CREATE OR REPLACE FUNCTION olake_it_catalog_fault() RETURNS trigger LANGUAGE plpgsql AS $fault$
+				DECLARE
+					fault RECORD;
+				BEGIN
+					SELECT action, marker INTO fault FROM olake_it_catalog_faults
+						WHERE table_namespace = OLD.table_namespace AND table_name = OLD.table_name;
+					IF FOUND THEN
+						IF fault.action = 'reject' THEN
+							RAISE EXCEPTION '%s on %%.%%', OLD.table_namespace, OLD.table_name;
+						END IF;
+						PERFORM set_config('application_name', fault.marker, true);
+						PERFORM pg_sleep(3600);
+					END IF;
+					RETURN NEW;
+				END
+				$fault$;
+				CREATE TRIGGER olake_it_catalog_fault BEFORE UPDATE ON iceberg_tables
+					FOR EACH ROW EXECUTE FUNCTION olake_it_catalog_fault();
+				RAISE NOTICE '%s created';
+			END IF;
+			INSERT INTO olake_it_catalog_faults (table_namespace, table_name, action, marker)
+				VALUES ('%s', '%s', '%s', '%s');
+		END
+		$arm$;`, catalogFaultLock, injectedCommitFailure, catalogFaultTriggerNotice,
 		fault.namespace, fault.table, testutils.Ternary(action == catalogFaultHold, "hold", "reject").(string), fault.marker))
 	require.NoError(t, err, "failed to arm the catalog fault on %s", table)
-	t.Logf("catalog fault armed on %s.%s", fault.namespace, table)
+	t.Logf("catalog fault armed on %s.%s%s", fault.namespace, table,
+		testutils.Ternary(strings.Contains(out, catalogFaultTriggerNotice), " (trigger created)", "").(string))
 	return fault
 }
 
-// remove disarms the fault and ends any commit it holds, aborting that transaction so the commit
-// never lands. Safe to repeat.
-func (f *catalogFault) remove(ctx context.Context, t *testing.T) {
+// remove ends any commit the fault holds, aborting that transaction so the commit never lands, and
+// then disarms the fault, dropping the trigger if no other fault is armed. The held commit must end
+// first: dropping the trigger would wait for it. Call it once no sync writes the table any more.
+// Safe to repeat.
+func (f *catalogFault) remove(ctx context.Context, t *testing.T) error {
 	t.Helper()
 	if _, err := catalogSQL(ctx, fmt.Sprintf(
-		"DELETE FROM olake_it_catalog_faults WHERE table_namespace = '%s' AND table_name = '%s'", f.namespace, f.table)); err != nil {
-		t.Errorf("failed to disarm the catalog fault on %s.%s: %v", f.namespace, f.table, err)
-	}
-	if _, err := catalogSQL(ctx, fmt.Sprintf(
 		"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = '%s'", f.marker)); err != nil {
-		t.Errorf("failed to end the commit held by the catalog fault: %v", err)
+		return fmt.Errorf("failed to end the commit held by the catalog fault: %w", err)
 	}
-	if !pollUntil(ctx, time.Minute, func() bool { return f.heldCommits(ctx, t) == 0 }) {
-		t.Errorf("the commit held by the catalog fault %s did not end", f.marker)
+	var held int
+	var heldErr error
+	if !pollUntil(ctx, time.Minute, func() bool {
+		held, heldErr = f.heldCommits(ctx)
+		return heldErr == nil && held == 0
+	}) {
+		return fmt.Errorf("the commit held by the catalog fault %s did not end (held %d, err %v)", f.marker, held, heldErr)
 	}
+	out, err := catalogSQL(ctx, fmt.Sprintf(`
+		DO $disarm$
+		BEGIN
+			PERFORM pg_advisory_xact_lock(%s);
+			IF to_regclass('olake_it_catalog_faults') IS NULL THEN
+				RETURN;
+			END IF;
+			DELETE FROM olake_it_catalog_faults WHERE table_namespace = '%s' AND table_name = '%s';
+			IF NOT EXISTS (SELECT 1 FROM olake_it_catalog_faults) THEN
+				PERFORM set_config('lock_timeout', '30s', true);
+				DROP TRIGGER IF EXISTS olake_it_catalog_fault ON iceberg_tables;
+				DROP FUNCTION IF EXISTS olake_it_catalog_fault();
+				DROP TABLE olake_it_catalog_faults;
+				RAISE NOTICE '%s dropped';
+			END IF;
+		END
+		$disarm$;`, catalogFaultLock, f.namespace, f.table, catalogFaultTriggerNotice))
+	if err != nil {
+		return fmt.Errorf("failed to disarm the catalog fault on %s.%s: %w", f.namespace, f.table, err)
+	}
+	if strings.Contains(out, catalogFaultTriggerNotice) {
+		t.Logf("catalog fault disarmed on %s.%s; no fault left armed, trigger dropped", f.namespace, f.table)
+	}
+	return nil
 }
 
 // heldCommits counts the commits the fault is holding open right now.
-func (f *catalogFault) heldCommits(ctx context.Context, t *testing.T) int {
-	t.Helper()
+func (f *catalogFault) heldCommits(ctx context.Context) (int, error) {
 	out, err := catalogSQL(ctx, fmt.Sprintf("SELECT count(*) FROM pg_stat_activity WHERE application_name = '%s'", f.marker))
 	if err != nil {
-		t.Logf("failed to look for held commits: %v", err)
-		return -1
+		return -1, fmt.Errorf("failed to look for held commits: %w", err)
 	}
 	var n int
-	if _, scanErr := fmt.Sscan(out, &n); scanErr != nil {
-		t.Logf("failed to parse held-commit count %q: %v", out, scanErr)
-		return -1
+	if _, err := fmt.Sscan(out, &n); err != nil {
+		return -1, fmt.Errorf("failed to parse held-commit count %q: %w", out, err)
 	}
-	return n
+	return n, nil
 }
 
 // catalogSQL runs SQL in the JDBC catalog database and returns its unaligned output.
@@ -899,7 +796,10 @@ func (m *multiTableRun) crashMidCommit(ctx context.Context, t *testing.T, crashT
 			return true
 		default:
 		}
-		if fault.heldCommits(ctx, t) != 1 {
+		if held, err := fault.heldCommits(ctx); err != nil || held != 1 {
+			if err != nil {
+				t.Logf("%v", err)
+			}
 			return false
 		}
 		now, err := m.readMetadataLocations(ctx)
@@ -925,7 +825,7 @@ func (m *multiTableRun) crashMidCommit(ctx context.Context, t *testing.T, crashT
 	r := <-done
 	code, _, _ := testutils.DockerExitResult(r.out, r.err, "sync")
 	require.NotEqualf(t, 0, code, "the killed sync reported success:\n%s", r.out)
-	fault.remove(ctx, t)
+	require.NoError(t, fault.remove(ctx, t), "failed to remove the catalog fault on %s", crashTable)
 
 	after := m.metadataLocations(ctx, t)
 	require.Equal(t, before[crashTable], after[crashTable], "the interrupted commit of %s landed", crashTable)
