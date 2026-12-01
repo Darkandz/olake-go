@@ -22,7 +22,7 @@ var multiTopicPartitions = []int32{2, 3, 2}
 // multiTopicSyncs is how many syncs the suite runs back to back, each resuming the one before.
 const multiTopicSyncs = 4
 
-// TestKafkaMultiTopicReaders syncs several multi-partition topics with one reader per partition, so
+// TestKafka2PCMultiTopicReaders syncs several multi-partition topics with one reader per partition, so
 // at the end of every sync several readers commit to the same table, each with the offsets of its
 // own partitions, and every reader closes its writers concurrently. Every sync is preceded by new
 // messages on every partition, so every reader has something to commit to its table.
@@ -32,7 +32,7 @@ const multiTopicSyncs = 4
 // message exactly once. A commit that overwrote another reader's offsets with older ones (Iceberg
 // retrying a property update computed from stale metadata, say) leaves the destination behind the
 // broker, and the next sync fails with the non-retryable "run clear destination" error.
-func TestKafkaMultiTopicReaders(t *testing.T) {
+func TestKafka2PCMultiTopicReaders(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	cfg := kafkaJSONBaseConfig(t)
