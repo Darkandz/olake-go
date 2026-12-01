@@ -19,7 +19,9 @@ import (
 // The multi-table CDC suite runs one CDC sync over several narrow tables, so the end of every run
 // closes several writers -- one destination commit per table, up to max_threads of them at once.
 // Its steps share one timeline (each sync resumes the state of the step before), the way the 2PC
-// suite does, and map one to one onto the cases it covers:
+// suite does, so once a step fails the later steps of that writer variant are reported as skipped
+// subtests instead of run; the other variants are unaffected. The steps map one to one onto the
+// cases the suite covers:
 //
 //  1. every table changes and every table commits, with max_threads below the table count
 //  2. max_threads=1: the writers close one at a time
@@ -231,11 +233,19 @@ func (th *TestHandler) multiTableCDC(ctx context.Context, t *testing.T, updateTy
 		}},
 	}
 
-	// Every step resumes the state the one before it wrote, so stop at the first failure.
+	// Every step resumes the state the one before it wrote, so after the first failure the remaining
+	// steps do not run; each still gets its own subtest, skipped with the step that failed, so the
+	// test output lists every step as passed, failed or skipped.
+	failed := ""
 	for _, step := range steps {
+		if failed != "" {
+			t.Run(step.name, func(t *testing.T) {
+				t.Skipf("skipped: step %q failed and this step depends on the state it did not write", failed)
+			})
+			continue
+		}
 		if !t.Run(step.name, step.run) {
-			t.Logf("stopping the multi-table CDC steps after %q failed; the remaining ones depend on the state it did not write", step.name)
-			break
+			failed = step.name
 		}
 	}
 }
